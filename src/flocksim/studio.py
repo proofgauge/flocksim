@@ -198,7 +198,7 @@ INDEX_HTML = r'''<!doctype html>
   header span { color: var(--muted); }
   main { display:grid; grid-template-columns: 330px 1fr; gap:22px; padding: 12px 28px 32px; }
   .card { background: var(--panel); border:1px solid var(--line); border-radius:16px; padding:18px; }
-  label { display:block; color: var(--muted); font-size:12px; letter-spacing:.08em; text-transform:uppercase; margin: 14px 0 6px; }
+  label, #preset-title { display:block; color: var(--muted); font-size:12px; letter-spacing:.08em; text-transform:uppercase; margin: 14px 0 6px; }
   select, input[type=number] { width:100%; background:#0a0e18; color:var(--ink); border:1px solid var(--line);
          border-radius:10px; padding:9px 10px; }
   input[type=range] { width:100%; accent-color: var(--accent); }
@@ -216,23 +216,33 @@ INDEX_HTML = r'''<!doctype html>
   button.ghost { background: transparent; color: var(--ink); border:1px solid var(--line); }
   #status { color: var(--muted); min-height: 1.2em; }
   @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+
+:root { color-scheme: dark; }
+input:focus-visible, select:focus-visible, textarea:focus-visible,
+button:focus-visible, a:focus-visible {
+  outline: 3px solid #88dbff;
+  outline-offset: 2px;
+}
+@media (forced-colors: active) {
+  :focus-visible { outline-color: Highlight; }
+}
 </style>
 </head>
 <body>
 <header><h1>flocksim</h1><span>studio &middot; wildlife collective motion</span></header>
 <main>
   <section class="card">
-    <label>Species preset</label>
-    <div class="presets" id="presets"></div>
-    <label>Seed</label>
+    <div id="preset-title">Species preset</div>
+    <div class="presets" id="presets" role="group" aria-labelledby="preset-title"></div>
+    <label for="seed">Seed</label>
     <input type="number" id="seed" value="3">
-    <label>Count <span id="cv"></span></label>
+    <label for="count">Count <span id="cv"></span></label>
     <input type="range" id="count" min="1" max="3000" step="1">
-    <label>Cohesion <span id="hv"></span></label>
+    <label for="cohesion">Cohesion <span id="hv"></span></label>
     <input type="range" id="cohesion" min="0" max="3" step="0.05">
-    <label>Speed <span id="sv"></span></label>
+    <label for="speed">Speed <span id="sv"></span></label>
     <input type="range" id="speed" min="0.25" max="2.5" step="0.05" value="1">
-    <label>Export size</label>
+    <label for="size">Export size</label>
     <select id="size">
       <option value="640x360">640 &times; 360</option>
       <option value="1280x720" selected>1280 &times; 720</option>
@@ -240,7 +250,7 @@ INDEX_HTML = r'''<!doctype html>
       <option value="720x1280">720 &times; 1280 (vertical)</option>
       <option value="1080x1080">1080 &times; 1080 (square)</option>
     </select>
-    <label>Export duration (s)</label>
+    <label for="duration">Export duration (s)</label>
     <input type="number" id="duration" value="4" min="1" max="12" step="0.5">
   </section>
   <section class="card stage">
