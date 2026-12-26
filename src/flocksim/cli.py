@@ -11,7 +11,7 @@ import numpy as np
 from flocksim import __version__
 from flocksim.media import IMAGE_EXTS, VIDEO_EXTS, save_image, write_clip
 from flocksim.presets import PRESETS, list_presets
-from flocksim.render import render_clip, simulate_frames
+from flocksim.render import render_clip, render_still
 
 
 def _res(text: str) -> tuple[int, int]:
@@ -43,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--resolution", type=_res, default=None, help="WIDTHxHEIGHT, e.g. 1280x720")
     r.add_argument("--width", type=int, default=None)
     r.add_argument("--height", type=int, default=None)
-    r.add_argument("--frame", type=int, default=40, help="for PNG: which frame after warm-up to save")
+    r.add_argument("--frame", type=int, default=40, help="zero-based still frame after warm-up")
     r.add_argument("--loop", action="store_true", help="crossfade the clip ends into a seamless loop")
     r.add_argument("--supersample", type=int, default=2, choices=(1, 2, 3),
                    help="antialiasing factor (1 = faster)")
@@ -84,12 +84,11 @@ def cmd_render(ns: argparse.Namespace) -> int:
     kw = dict(count=ns.count, cohesion=ns.cohesion, alignment=ns.alignment, speed=ns.speed,
               ss=ns.supersample)
     if ext in IMAGE_EXTS:
-        frame = list(simulate_frames(ns.preset, w, h, ns.seed, max(1, ns.frame), fps=ns.fps,
-                                     **kw))[-1]
+        frame = render_still(ns.preset, w, h, ns.seed, ns.frame, fps=ns.fps, **kw)
         save_image(frame, out)
         print(f"wrote {out} ({w}x{h}, {ns.preset})")
         return 0
-    if ns.duration <= 0:
+    if ns.duration <= 0 or not np.isfinite(ns.duration):
         raise ValueError("duration must be positive")
     n = max(2, int(round(ns.duration * ns.fps)))
     frames = render_clip(ns.preset, w, h, ns.seed, n, fps=ns.fps, loop=ns.loop, **kw)
@@ -128,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
 
             serve(ns.host, ns.port, open_browser=not ns.no_browser)
             return 0
-    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     return 1

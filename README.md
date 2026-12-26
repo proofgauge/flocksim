@@ -16,7 +16,7 @@ fireflies with motion trails. Pure CPU Python, no GPU or ML models.
 pip install git+https://github.com/proofgauge/flocksim
 ```
 
-Requires Python 3.11+, NumPy, Pillow, and `ffmpeg` on PATH for GIF/MP4 output.
+Requires Python 3.11+, NumPy, Pillow, and `ffmpeg` with libx264 on PATH for MP4 output. GIF uses Pillow.
 
 ## Quickstart
 
@@ -56,7 +56,7 @@ flocksim studio
 | `--duration` | 4.0 | Clip length in seconds |
 | `--fps` | 30 | Frames per second |
 | `--resolution` | `1280x720` | `WIDTHxHEIGHT` (or `--width` / `--height`) |
-| `--frame` | 40 | For PNG, which frame after warm-up to save |
+| `--frame` | 40 | Zero-based frame after warm-up for a still image |
 | `--loop` | off | Crossfade clip ends into a seamless loop |
 | `--supersample` | 2 | Antialiasing factor (1 = faster) |
 
@@ -85,6 +85,32 @@ write_clip(render_clip("monarch-flutter", 960, 540, seed=3, frames=96, fps=24, l
 ```
 
 `simulate_frames` and `render_clip` accept `count`, `cohesion`, `alignment`, `speed` and `ss`.
+
+## Matching frames across interfaces
+
+The first frame after warm-up has index 0. Use the same seed, dimensions, fps, supersampling and frame number when comparing outputs. For a still, the CLI and Studio default to 40, and Python's `render_still` defaults to 30. The CLI previously selected frame 1 for `--frame 2`. A local check of the following example went from 1,045 differing RGB components to zero.
+
+```bash
+flocksim render -p seabird-glide --count 7 --supersample 1 --resolution 128x72 --frame 2 -o gulls.png
+```
+
+```python
+import numpy as np
+from PIL import Image
+from flocksim import simulate_frames
+
+expected = list(simulate_frames("seabird-glide", 128, 72, seed=3, count=7, frames=3, ss=1))[2]
+with Image.open("gulls.png") as actual:
+    np.testing.assert_array_equal(actual, expected)
+```
+
+Repeated rendering at one instant leaves the firefly trail unchanged. The still helper advances motion without rasterising every earlier image for the other five presets.
+
+Neighbour selection evaluates exact distances in bounded row blocks. The work still grows quadratically with count, but vector data is materialised only for nearby pairs in one block. For exact overlaps the two agents receive opposite directions along a deterministic axis. The tests compare the force components against an independent scalar implementation across block boundaries.
+
+A successful clip replaces its output after encoding. MP4 pads odd dimensions by one pixel as needed. GIF preserves dimensions, assigns cumulative centisecond delays and uses temporary lossless images beside the destination. Allow disk space for the full sequence.
+
+Run `python -m pytest -q tests/test_motion_contract.py` to check the frame and motion contracts.
 
 ## Studio
 

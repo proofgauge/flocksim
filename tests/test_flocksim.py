@@ -240,9 +240,11 @@ def test_loop_length_and_seam():
 def test_media_png_gif_mp4(tmp_path):
     frames = list(simulate_frames("seabird-glide", 128, 72, 3, 6, ss=1))
     save_image(frames[0], tmp_path / "a.png")
-    assert Image.open(tmp_path / "a.png").size == (128, 72)
+    with Image.open(tmp_path / "a.png") as image:
+        assert image.size == (128, 72)
     assert write_clip(frames, tmp_path / "a.gif", 24) == 6
-    assert Image.open(tmp_path / "a.gif").n_frames == 6
+    with Image.open(tmp_path / "a.gif") as image:
+        assert image.n_frames == 6
     if shutil.which("ffmpeg"):
         assert write_clip(frames, tmp_path / "a.mp4", 24) == 6
         assert (tmp_path / "a.mp4").stat().st_size > 500
@@ -279,7 +281,8 @@ def test_cli_bad_output(tmp_path, capsys):
 def test_cli_sheet(tmp_path):
     out = tmp_path / "sheet.png"
     assert main(["sheet", "-o", str(out), "--panel-width", "96"]) == 0
-    assert Image.open(out).width > 288
+    with Image.open(out) as image:
+        assert image.width > 288
 
 
 def test_cli_module_version():
@@ -307,17 +310,20 @@ def test_studio_endpoints():
             headers={"Content-Type": "application/json"})
         res = urllib.request.urlopen(req)
         assert res.headers["Content-Type"] == "image/png" and res.read(4) == b"\x89PNG"
+        res.close()
         bad = urllib.request.Request(
             base + "/api/export", data=json.dumps({"preset": "nope"}).encode(),
             headers={"Content-Type": "application/json"})
         with pytest.raises(urllib.error.HTTPError) as ei:
             urllib.request.urlopen(bad)
+        ei.value.close()
         assert ei.value.code == 400
         prev = urllib.request.Request(
             base + "/api/preview", data=json.dumps({"preset": "firefly-meadow", "width": 128,
                                                   "height": 72, "frames": 6}).encode(),
             headers={"Content-Type": "application/json"})
-        assert urllib.request.urlopen(prev).read(3) == b"GIF"
+        with urllib.request.urlopen(prev) as response:
+            assert response.read(3) == b"GIF"
     finally:
         httpd.shutdown()
         httpd.server_close()

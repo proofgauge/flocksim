@@ -41,13 +41,15 @@ class Scene:
                  ss: int = 2, count: int | None = None, cohesion: float | None = None,
                  alignment: float | None = None, speed: float | None = None):
         p = preset if isinstance(preset, Preset) else get_preset(preset)
-        if count is not None and not 1 <= int(count) <= 3000:
+        if count is not None and (not isinstance(count, int) or not 1 <= count <= 3000):
             raise ValueError("count must be between 1 and 3000")
         self.preset = with_overrides(p, count, cohesion, alignment, speed)
         self.w, self.h = int(width), int(height)
         if self.w < 32 or self.h < 32:
             raise ValueError("resolution must be at least 32x32")
-        self.ss = int(ss)
+        if not isinstance(ss, int) or not 1 <= ss <= 3:
+            raise ValueError("supersampling must be 1, 2 or 3")
+        self.ss = ss
         self.seed = int(seed)
         self.aspect = self.w / self.h
         rng = np.random.default_rng([self.seed & 0xFFFFFFFF, 77])
@@ -57,6 +59,7 @@ class Scene:
         self._setup_guides()
         self.t = 0.0
         self.trail_buf: np.ndarray | None = None
+        self._trail_time: float | None = None
         if self.preset.kind == "firefly":
             self.trail_buf = np.zeros((self.h, self.w, 3), np.float32)
         if self.preset.kind == "koi":
@@ -106,6 +109,8 @@ class Scene:
         self.t += dt
 
     def warmup(self, seconds: float = 4.0, fps: float = 30.0) -> None:
+        if not np.isfinite(fps) or fps <= 0 or not np.isfinite(seconds) or seconds < 0:
+            raise ValueError("fps must be positive and warmup non-negative, both finite")
         dt = 1.0 / fps
         for _ in range(int(seconds * fps)):
             self.step(dt)
@@ -417,7 +422,9 @@ class Scene:
             s = max(1.0, L0 * 0.5)
             d.ellipse([bx - s, by - s * 0.6, bx + s, by + s * 0.6], fill=(30, 30, 20, 160))
         assert self.trail_buf is not None
-        self.trail_buf = self.trail_buf * 0.86 + glow * 0.22
+        if self._trail_time != self.t:
+            self.trail_buf = self.trail_buf * 0.86 + glow * 0.22
+            self._trail_time = self.t
         return glow + self.trail_buf
 
     def _firefly_post(self, arr: np.ndarray, glow: np.ndarray) -> np.ndarray:
@@ -432,6 +439,8 @@ def simulate_frames(preset: str, width: int, height: int, seed: int = 3, frames:
                     count: int | None = None, cohesion: float | None = None,
                     alignment: float | None = None, speed: float | None = None,
                     ) -> Iterator[np.ndarray]:
+    if not isinstance(frames, int) or frames <= 0:
+        raise ValueError("frames must be a positive integer")
     scene = Scene(preset, width, height, seed, ss, count, cohesion, alignment, speed)
     scene.warmup(warmup, fps)
     for _ in range(frames):
@@ -441,19 +450,24 @@ def simulate_frames(preset: str, width: int, height: int, seed: int = 3, frames:
 
 def render_still(preset: str, width: int, height: int, seed: int = 3, frame: int = 30,
                  fps: float = 30.0, **kw) -> np.ndarray:
-    frames = simulate_frames(preset, width, height, seed, frame + 1, fps, **kw)
-    out = None
-    for fr in frames:
-        out = fr
-    assert out is not None
-    return out
+    """Render a zero-based post-warmup frame, retaining any firefly trail history."""
+    if not isinstance(frame, int) or frame < 0:
+        raise ValueError("frame must be a non-negative integer")
+    warmup = kw.pop("warmup", 4.0)
+    scene = Scene(preset, width, height, seed, **kw)
+    scene.warmup(warmup, fps)
+    for _ in range(frame):
+        if scene.trail_buf is not None:
+            scene.render()
+        scene.step(1 / fps)
+    return scene.render()
 
 
 def render_clip(preset: str, width: int, height: int, seed: int = 3, frames: int = 90,
                 fps: float = 30.0, loop: bool = False, crossfade: int | None = None,
                 **kw) -> Iterator[np.ndarray]:
     """Yield frames; with ``loop`` the tail crossfades into the head for a seamless loop."""
-    if not loop:
+    if not loop or frames == 1:
         yield from simulate_frames(preset, width, height, seed, frames, fps, **kw)
         return
     cf = crossfade if crossfade is not None else max(4, min(frames // 3, int(fps * 0.75)))

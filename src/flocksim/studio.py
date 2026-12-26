@@ -15,7 +15,7 @@ from PIL import Image
 from flocksim import __version__
 from flocksim.media import write_clip
 from flocksim.presets import PRESETS, list_presets
-from flocksim.render import render_clip, simulate_frames
+from flocksim.render import render_clip, render_still
 
 MAX_BODY = 64 * 1024
 _render_lock = threading.Lock()
@@ -61,7 +61,7 @@ def preview_gif(req: dict) -> bytes:
     h = max(64, min(int(req.get("height", 270)), 640))
     n = max(6, min(int(req.get("frames", 36)), 90))
     with _render_lock:
-        frames = list(render_clip(preset, w, h, seed, n, 24, loop=True, ss=1, warmup=3.0, **kw))
+        frames = render_clip(preset, w, h, seed, n, 24, loop=True, ss=1, warmup=3.0, **kw)
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "preview.gif"
             write_clip(frames, path, 24)
@@ -80,7 +80,7 @@ def export_bytes(req: dict) -> tuple[bytes, str, str]:
     with _render_lock, tempfile.TemporaryDirectory() as td:
         path = Path(td) / f"flocksim.{fmt}"
         if fmt == "png":
-            frame = list(simulate_frames(preset, w, h, seed, 40, fps=fps, **kw))[-1]
+            frame = render_still(preset, w, h, seed, int(req.get("frame", 40)), fps=fps, **kw)
             Image.fromarray(np.asarray(frame), "RGB").save(path, "PNG")
             return path.read_bytes(), "image/png", f"flocksim-{preset}.png"
         n = max(2, min(int(round(duration * fps)), fps * 12))
@@ -195,7 +195,7 @@ INDEX_HTML = r'''<!doctype html>
     <label>Seed</label>
     <input type="number" id="seed" value="3">
     <label>Count <span id="cv"></span></label>
-    <input type="range" id="count" min="2" max="900" step="1">
+    <input type="range" id="count" min="1" max="3000" step="1">
     <label>Cohesion <span id="hv"></span></label>
     <input type="range" id="cohesion" min="0" max="3" step="0.05">
     <label>Speed <span id="sv"></span></label>
@@ -223,7 +223,7 @@ INDEX_HTML = r'''<!doctype html>
   </section>
 </main>
 <script>
-let presets = [], current = "starling-murmuration", busy = false;
+let presets = [], current = "starling-murmuration", busy = false, queued = false;
 const el = (id) => document.getElementById(id);
 function vals() {
   const [w, h] = el("size").value.split("x").map(Number);
@@ -250,17 +250,26 @@ function selectPreset(slug) {
   preview();
 }
 async function preview() {
-  if (busy) return;
+  if (busy) { queued = true; return; }
   busy = true;
   el("status").textContent = "Simulating flock…";
   try {
-    const body = vals(); body.width = 480; body.height = 270;
+    const body = vals();
+    const scale = 480 / Math.max(body.width, body.height);
+    body.width = Math.round(body.width * scale);
+    body.height = Math.round(body.height * scale);
     const res = await fetch("/api/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
     if (!res.ok) { el("status").textContent = "Preview failed"; return; }
     const blob = await res.blob();
+    if (queued) return;
+    const prior = el("view").src;
     el("view").src = URL.createObjectURL(blob);
+    if (prior.startsWith("blob:")) URL.revokeObjectURL(prior);
     el("status").textContent = current + " · looping preview";
-  } finally { busy = false; }
+  } finally {
+    busy = false;
+    if (queued) { queued = false; preview(); }
+  }
 }
 async function exportFmt(fmt) {
   el("status").textContent = "Exporting " + fmt.toUpperCase() + "…";
@@ -270,8 +279,9 @@ async function exportFmt(fmt) {
   const blob = await res.blob();
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  a.download = "flocksim-" + current + "." + fmt;
+  a.download = "flocksim-" + body.preset + "." + fmt;
   a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   el("status").textContent = "Saved " + a.download;
 }
 async function boot() {
@@ -287,6 +297,7 @@ async function boot() {
     box.append(b);
   });
   ["count","cohesion","speed"].forEach(id => el(id).oninput = syncLabels);
+  el("size").onchange = preview;
   el("preview").onclick = preview;
   document.querySelectorAll("[data-fmt]").forEach(b => b.onclick = () => exportFmt(b.dataset.fmt));
   selectPreset(current);

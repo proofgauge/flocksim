@@ -3,6 +3,7 @@ predator, attractor, flow-field, orbit and boundary steering."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -57,6 +58,16 @@ class Flock:
     HISTORY = 96
 
     def __init__(self, params: FlockParams, aspect: float, seed: int, rng_stream: int = 0):
+        if not isinstance(params.count, int) or not 1 <= params.count <= 3000:
+            raise ValueError("count must be a whole number from 1 to 3000")
+        if not math.isfinite(aspect) or aspect <= 0:
+            raise ValueError("aspect must be positive and finite")
+        if not all(math.isfinite(x) for x in vars(params).values()):
+            raise ValueError("flock parameters must be finite")
+        if min(params.cruise, params.sep_radius, params.neigh_radius, params.max_turn, params.max_force) < 0:
+            raise ValueError("cruise, radii and limits must be non-negative")
+        if params.predator > 0 and params.predator_radius <= 0:
+            raise ValueError("predator avoidance requires a positive radius")
         self.p = params
         self.aspect = float(aspect)
         self.rng = np.random.default_rng([int(seed) & 0xFFFFFFFF, rng_stream])
@@ -89,38 +100,55 @@ class Flock:
     def hunter_at(self, t: float) -> np.ndarray:
         return self.hunter
 
-    def step(self, dt: float) -> None:
+    def _neighbour_forces(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Exact row-wise rules, with bounded scratch space even for a dense flock."""
         p = self.p
         pos, vel = self.pos, self.vel
-        n = self.n
-        d = pos[None, :, :] - pos[:, None, :]  # from i to j
-        dist = np.sqrt((d * d).sum(-1))
-        np.fill_diagonal(dist, np.inf)
-        speed = np.linalg.norm(vel, axis=1, keepdims=True)
-        head = vel / np.maximum(speed, 1e-9)
-        unit = d / np.maximum(dist, 1e-9)[..., None]
-        cosang = (unit * head[:, None, :]).sum(-1)
-        visible = cosang > p.fov_cos
+        heading = vel / np.maximum(np.linalg.norm(vel, axis=1, keepdims=True), 1e-9)
+        sep, ali, coh = (np.zeros_like(pos) for _ in range(3))
+        radius2 = max(p.sep_radius, p.neigh_radius) ** 2
+        # A 3000-agent interaction matrix has nine million entries. Limit
+        # each block to about 128k candidates before building vector data.
+        block = max(1, 131072 // self.n)
+        for start in range(0, self.n, block):
+            stop = min(start + block, self.n)
+            n = stop - start
+            delta = pos[start:stop]
+            d2 = (delta[:, 0, None] - pos[:, 0]) ** 2 + (delta[:, 1, None] - pos[:, 1]) ** 2
+            d2[np.arange(n), np.arange(start, stop)] = np.inf
+            row, j = np.nonzero(d2 < radius2)
+            if not len(j):
+                continue
+            i = start + row
+            dist = np.sqrt(d2[row, j])
+            unit = (pos[j] - pos[i]) / np.maximum(dist, 1e-9)[:, None]
+            visible = (unit * heading[i]).sum(axis=1) > p.fov_cos
+            neighbours = (dist < p.neigh_radius) & visible
+            count = np.bincount(row[neighbours], minlength=n)
+            for target, values in ((ali, vel), (coh, pos)):
+                for axis in range(2):
+                    total = np.bincount(row[neighbours], values[j[neighbours], axis], minlength=n)
+                    diff = total / np.maximum(count, 1) - values[start:stop, axis]
+                    target[start:stop, axis] = np.where(count > 0, diff, 0.0)
 
-        neigh = (dist < p.neigh_radius) & visible
-        cnt = neigh.sum(1)
-        has = cnt > 0
+            # A coincident pair has no geometric direction. Give it one
+            # reproducible axis and opposite signs, without consuming RNG.
+            overlap = dist == 0
+            if overlap.any():
+                angle = (i[overlap] + j[overlap]) * 2.399963229728653
+                axis = np.stack([np.cos(angle), np.sin(angle)], axis=1)
+                unit[overlap] = axis * np.sign(j[overlap] - i[overlap])[:, None]
+            weight = np.maximum(0.0, p.sep_radius - dist) / np.maximum(dist, 1e-4)
+            for axis in range(2):
+                sep[start:stop, axis] = -np.bincount(row, unit[:, axis] * weight, minlength=n)
+        return sep, ali, coh
 
-        # separation: inverse-distance weighted push away from close neighbours
-        close = dist < p.sep_radius
-        safe = np.where(close, dist, 1.0)
-        w = np.where(close, (1.0 - safe / p.sep_radius) / np.maximum(safe, 1e-4) * p.sep_radius, 0.0)
-        sep = -(unit * w[..., None]).sum(1)
-
-        # alignment: match average neighbour velocity
-        vsum = (vel[None, :, :] * neigh[..., None]).sum(1)
-        avg_v = vsum / np.maximum(cnt, 1)[:, None]
-        ali = np.where(has[:, None], avg_v - vel, 0.0)
-
-        # cohesion: steer toward neighbour centre
-        psum = (pos[None, :, :] * neigh[..., None]).sum(1)
-        centre = psum / np.maximum(cnt, 1)[:, None]
-        coh = np.where(has[:, None], centre - pos, 0.0)
+    def step(self, dt: float) -> None:
+        if not math.isfinite(dt) or dt <= 0:
+            raise ValueError("dt must be positive and finite")
+        p = self.p
+        pos, vel = self.pos, self.vel
+        sep, ali, coh = self._neighbour_forces()
 
         def norm(v: np.ndarray) -> np.ndarray:
             return v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-9)
@@ -159,14 +187,15 @@ class Flock:
         # soft boundary: push back inside the margins
         # look-ahead soft boundary: steer on the predicted position so fast
         # agents turn before reaching the edge, and never pile up against it
-        look = pos + vel * 1.2
-        m = p.margin
-        zone = m * 2.2
-        bx = np.clip((m + zone - look[:, 0]) / zone, 0, None) ** 1.5 \
-            - np.clip((look[:, 0] - (self.aspect - m - zone)) / zone, 0, None) ** 1.5
-        by = np.clip((m + zone - look[:, 1]) / zone, 0, None) ** 1.5 \
-            - np.clip((look[:, 1] - (1.0 - m - zone)) / zone, 0, None) ** 1.5
-        steer += p.boundary * np.stack([bx, by], 1)
+        if p.boundary and p.margin > 0:
+            look = pos + vel * 1.2
+            m = p.margin
+            zone = m * 2.2
+            bx = np.clip((m + zone - look[:, 0]) / zone, 0, None) ** 1.5 \
+                - np.clip((look[:, 0] - (self.aspect - m - zone)) / zone, 0, None) ** 1.5
+            by = np.clip((m + zone - look[:, 1]) / zone, 0, None) ** 1.5 \
+                - np.clip((look[:, 1] - (1.0 - m - zone)) / zone, 0, None) ** 1.5
+            steer += p.boundary * np.stack([bx, by], 1)
 
         steer = _limit(steer, p.max_force)
 
@@ -190,7 +219,6 @@ class Flock:
         self.t += dt
         self.hist = np.roll(self.hist, 1, axis=0)
         self.hist[0] = self.pos
-        _ = n
 
     def turn_rate(self) -> np.ndarray:
         """Signed curvature proxy from recent history (for banking)."""
