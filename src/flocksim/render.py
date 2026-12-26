@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 from collections.abc import Iterator
 
 import numpy as np
@@ -44,6 +45,8 @@ class Scene:
         if count is not None and (not isinstance(count, int) or not 1 <= count <= 3000):
             raise ValueError("count must be between 1 and 3000")
         self.preset = with_overrides(p, count, cohesion, alignment, speed)
+        if any(isinstance(x, bool) or not isinstance(x, (int, np.integer)) for x in (width, height, seed)):
+            raise ValueError("width, height and seed must be integers")
         self.w, self.h = int(width), int(height)
         if self.w < 32 or self.h < 32:
             raise ValueError("resolution must be at least 32x32")
@@ -393,13 +396,15 @@ class Scene:
             r = L * 0.022
             d.ellipse([p[0] - r, p[1] - r, p[0] + r, p[1] + r], fill=(250, 246, 236, 240))
 
-    def _draw_fireflies(self, layer: Image.Image) -> np.ndarray:
+    def _draw_fireflies(self, layer: Image.Image | None) -> np.ndarray:
         f = self.flock
-        d = ImageDraw.Draw(layer)
+        d = ImageDraw.Draw(layer) if layer is not None else None
         t = self.t
         L0 = self.preset.size * self.h * self.ss
         glow = np.zeros((self.h, self.w, 3), np.float32)
-        yy, xx = np.mgrid[0:self.h, 0:self.w].astype(np.float32)
+        # Evaluate each local halo using vectors, without two full-frame grids.
+        yy = np.arange(self.h, dtype=np.float32)
+        xx = np.arange(self.w, dtype=np.float32)
         for i in range(f.n):
             freq = 0.25 + 0.35 * f.trait[i, 0]
             pulse = max(0.0, np.sin(2 * np.pi * freq * t + f.phase[i])) ** 3
@@ -412,11 +417,13 @@ class Scene:
             y0, y1 = int(max(0, y - rad * 4)), int(min(self.h, y + rad * 4 + 1))
             if x1 <= x0 or y1 <= y0:
                 continue
-            r2 = (xx[y0:y1, x0:x1] - x) ** 2 + (yy[y0:y1, x0:x1] - y) ** 2
+            r2 = (xx[None, x0:x1] - x) ** 2 + (yy[y0:y1, None] - y) ** 2
             halo = np.exp(-r2 / (2 * rad * rad)) * 0.75 + np.exp(-r2 / (2 * (rad * 2.6) ** 2)) * 0.10
             core = np.exp(-r2 / (2 * (rad * 0.35) ** 2))
             col = np.array(_mix((214, 236, 96), (255, 214, 110), f.variant[i]), np.float32) / 255
             glow[y0:y1, x0:x1] += (halo[..., None] * col + core[..., None] * np.array([1.0, 0.98, 0.8])) * inten
+            if d is None:
+                continue
             # tiny body
             bx, by = x * self.ss, y * self.ss
             s = max(1.0, L0 * 0.5)
@@ -425,7 +432,7 @@ class Scene:
         if self._trail_time != self.t:
             self.trail_buf = self.trail_buf * 0.86 + glow * 0.22
             self._trail_time = self.t
-        return glow + self.trail_buf
+        return glow + self.trail_buf if d is not None else self.trail_buf
 
     def _firefly_post(self, arr: np.ndarray, glow: np.ndarray) -> np.ndarray:
         g = Image.fromarray((np.clip(glow, 0, 4) / 4 * 255).astype(np.uint8), "RGB")
@@ -458,34 +465,43 @@ def render_still(preset: str, width: int, height: int, seed: int = 3, frame: int
     scene.warmup(warmup, fps)
     for _ in range(frame):
         if scene.trail_buf is not None:
-            scene.render()
+            # Preserve every trail update without drawing and downsampling
+            # bodies or postprocessing throwaway full frames.
+            scene._draw_fireflies(None)
         scene.step(1 / fps)
     return scene.render()
+
+
+_CROSSFADE_BYTES = 32 * 1024**2
 
 
 def render_clip(preset: str, width: int, height: int, seed: int = 3, frames: int = 90,
                 fps: float = 30.0, loop: bool = False, crossfade: int | None = None,
                 **kw) -> Iterator[np.ndarray]:
     """Yield frames; with ``loop`` the tail crossfades into the head for a seamless loop."""
+    if type(frames) is not int or frames < 1 or not np.isfinite(fps) or fps <= 0:
+        raise ValueError("frames must be a positive integer and fps finite and positive")
+    if crossfade is not None and (type(crossfade) is not int or crossfade < 1):
+        raise ValueError("crossfade must be a positive integer")
     if not loop or frames == 1:
         yield from simulate_frames(preset, width, height, seed, frames, fps, **kw)
         return
     cf = crossfade if crossfade is not None else max(4, min(frames // 3, int(fps * 0.75)))
-    cf = max(1, min(cf, frames - 1))
-    buf: list[np.ndarray] = []
-    head: list[np.ndarray] = []
-    for k, fr in enumerate(simulate_frames(preset, width, height, seed, frames + cf, fps, **kw)):
-        if k < cf:
-            head.append(fr)
-        elif k < frames:
-            yield fr
-        else:
-            buf.append(fr)
-    if frames <= cf:
-        # very short clip: just output what we have
-        yield from head[:frames]
-        return
-    for j, fr in enumerate(buf):
-        a = (j + 1) / (cf + 1)
-        mix = fr.astype(np.float32) * (1 - a) + head[j].astype(np.float32) * a
-        yield (mix + 0.5).astype(np.uint8)
+    cf = min(cf, frames - 1)
+    # Keep the head only. Spill large sequences beyond the in-memory budget
+    # and mix the tail as each new frame arrives.
+    with tempfile.SpooledTemporaryFile(max_size=_CROSSFADE_BYTES) as head:
+        if cf * width * height * 3 > _CROSSFADE_BYTES:
+            head.rollover()
+        for k, fr in enumerate(simulate_frames(preset, width, height, seed, frames + cf, fps, **kw)):
+            if k < cf:
+                head.write(memoryview(np.ascontiguousarray(fr)))
+            elif k < frames:
+                yield fr
+            else:
+                if k == frames:
+                    head.seek(0)
+                start = np.frombuffer(head.read(fr.nbytes), np.uint8).reshape(fr.shape)
+                a = (k - frames + 1) / (cf + 1)
+                mix = fr.astype(np.float32) * (1 - a) + start.astype(np.float32) * a
+                yield (mix + 0.5).astype(np.uint8)

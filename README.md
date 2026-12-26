@@ -104,7 +104,9 @@ with Image.open("gulls.png") as actual:
     np.testing.assert_array_equal(actual, expected)
 ```
 
-Repeated rendering at one instant leaves the firefly trail unchanged. The still helper advances motion without rasterising every earlier image for the other five presets.
+Repeated rendering at one instant leaves the firefly trail unchanged. All six still presets skip intermediate rasterisation. For example, `render_still("firefly-meadow", 320, 180, frame=24, count=35, warmup=.2)` makes one full render instead of 25. It still updates the glow history on each step. A pixel comparison against sequential rendering gives identical output.
+
+Looping clips stream the tail and keep at most 32 MiB of raw head frames in memory before using a temporary file. Allow temporary space of `crossfade × width × height × 3` bytes for larger sequences. This budget covers the stored head only. Each render, blend and encoder has additional working memory. Still and clip writers expect nonempty RGB uint8 arrays. A failed frame cancels the whole clip even if a caller catches the exception inside the writer context.
 
 Neighbour selection evaluates exact distances in bounded row blocks. The work still grows quadratically with count, but vector data is materialised only for nearby pairs in one block. For exact overlaps the two agents receive opposite directions along a deterministic axis. The tests compare the force components against an independent scalar implementation across block boundaries.
 
@@ -118,7 +120,7 @@ Run `python -m pytest -q tests/test_motion_contract.py` to check the frame and m
 (standard-library `http.server`; nothing leaves your machine). Pick a species
 preset, move the count, cohesion and speed sliders, set a seed, and render a
 looping live preview. Export PNG, GIF or MP4 from 640x360 up to 1920x1080,
-including vertical and square formats.
+including vertical and square formats. Invalid settings are reported separately from preview progress. The local export API accepts integer dimensions of 64–1920 pixels, 1–60 fps, PNG frame indices 0–720 and positive clip durations up to 12 seconds (at least two frames). Use JSON booleans for `loop`. Out-of-range values return a validation error instead of silently changing the export. Test these paths with `python -m pytest -q tests/test_streaming.py`.
 
 ## How it works
 

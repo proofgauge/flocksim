@@ -37,29 +37,52 @@ def presets_payload() -> list[dict]:
     return out
 
 
+def _integer(req, key, default, low=None, high=None):
+    value = req.get(key, default)
+    if isinstance(value, str):
+        value = int(value)
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if type(value) is not int:
+        raise ValueError(f"{key} must be an integer")
+    if low is not None and not low <= value <= high:
+        raise ValueError(f"{key} must be between {low} and {high}")
+    return value
+
+
+def _number(req, key, default, low, high):
+    value = req.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (float, int, str)):
+        raise ValueError(f"{key} must be numeric")
+    if isinstance(value, str):
+        value = float(value)
+    if not low <= value <= high:
+        raise ValueError(f"{key} must be between {low} and {high}")
+    return float(value)
+
+
 def _params(req: dict) -> tuple[str, int, dict]:
+    if not isinstance(req, dict):
+        raise ValueError("expected a JSON object")
     preset = req.get("preset", "starling-murmuration")
-    if preset not in PRESETS:
+    if not isinstance(preset, str) or preset not in PRESETS:
         raise ValueError(f"unknown preset: {preset}")
-    seed = int(req.get("seed", 3))
+    seed = _integer(req, "seed", 3)
     kw: dict = {}
     if req.get("count") is not None:
-        c = int(req["count"])
-        if not 1 <= c <= 3000:
-            raise ValueError("count must be between 1 and 3000")
-        kw["count"] = c
+        kw["count"] = _integer(req, "count", None, 1, 3000)
     if req.get("cohesion") is not None:
-        kw["cohesion"] = max(0.0, min(float(req["cohesion"]), 4.0))
+        kw["cohesion"] = _number(req, "cohesion", None, 0.0, 4.0)
     if req.get("speed") is not None:
-        kw["speed"] = max(0.1, min(float(req["speed"]), 3.0))
+        kw["speed"] = _number(req, "speed", None, 0.1, 3.0)
     return preset, seed, kw
 
 
 def preview_gif(req: dict) -> bytes:
     preset, seed, kw = _params(req)
-    w = max(64, min(int(req.get("width", 480)), 640))
-    h = max(64, min(int(req.get("height", 270)), 640))
-    n = max(6, min(int(req.get("frames", 36)), 90))
+    w = _integer(req, "width", 480, 64, 640)
+    h = _integer(req, "height", 270, 64, 640)
+    n = _integer(req, "frames", 36, 6, 90)
     with _render_lock:
         frames = render_clip(preset, w, h, seed, n, 24, loop=True, ss=1, warmup=3.0, **kw)
         with tempfile.TemporaryDirectory() as td:
@@ -73,19 +96,25 @@ def export_bytes(req: dict) -> tuple[bytes, str, str]:
     fmt = str(req.get("format", "mp4")).lower()
     if fmt not in ("png", "gif", "mp4"):
         raise ValueError("format must be png, gif or mp4")
-    w = max(64, min(int(req.get("width", 1280)), 1920))
-    h = max(64, min(int(req.get("height", 720)), 1920))
-    fps = max(1, min(int(req.get("fps", 30)), 60))
-    duration = float(req.get("duration", 4.0))
+    w = _integer(req, "width", 1280, 64, 1920)
+    h = _integer(req, "height", 720, 64, 1920)
+    fps = _integer(req, "fps", 30, 1, 60)
+    if fmt != "png":
+        duration = _number(req, "duration", 4.0, 0, 12)
+        if duration <= 0:
+            raise ValueError("duration must be positive")
+        loop = req.get("loop", fmt == "gif")
+        if not isinstance(loop, bool):
+            raise ValueError("loop must be a boolean")
     with _render_lock, tempfile.TemporaryDirectory() as td:
         path = Path(td) / f"flocksim.{fmt}"
         if fmt == "png":
-            frame = render_still(preset, w, h, seed, int(req.get("frame", 40)), fps=fps, **kw)
+            index = _integer(req, "frame", 40, 0, 720)
+            frame = render_still(preset, w, h, seed, index, fps=fps, **kw)
             Image.fromarray(np.asarray(frame), "RGB").save(path, "PNG")
             return path.read_bytes(), "image/png", f"flocksim-{preset}.png"
-        n = max(2, min(int(round(duration * fps)), fps * 12))
-        frames = render_clip(preset, w, h, seed, n, fps, loop=bool(req.get("loop", fmt == "gif")),
-                             **kw)
+        n = max(2, round(duration * fps))
+        frames = render_clip(preset, w, h, seed, n, fps, loop=loop, **kw)
         write_clip(frames, path, fps)
         ctype = "image/gif" if fmt == "gif" else "video/mp4"
         return path.read_bytes(), ctype, f"flocksim-{preset}.{fmt}"
@@ -109,9 +138,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json_body(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
-        if n > MAX_BODY:
+        if not 0 <= n <= MAX_BODY:
             raise ValueError("request too large")
-        return json.loads(self.rfile.read(n) or b"{}")
+        data = self.rfile.read(n)
+        if len(data) != n:
+            raise ValueError("incomplete request")
+        return json.loads(data or b"{}")
 
     def do_GET(self):
         if self.path in ("/", "/index.html"):
@@ -132,7 +164,7 @@ class Handler(BaseHTTPRequestHandler):
                            {"Content-Disposition": f'attachment; filename="{name}"'})
             else:
                 self._send(404, b"not found", "text/plain")
-        except (ValueError, KeyError, TypeError, RuntimeError, json.JSONDecodeError) as exc:
+        except (ValueError, KeyError, TypeError, RuntimeError, OverflowError) as exc:
             self._send(400, json.dumps({"error": str(exc)}).encode(), "application/json")
 
 
@@ -213,7 +245,8 @@ INDEX_HTML = r'''<!doctype html>
   </section>
   <section class="card stage">
     <img id="view" alt="preview">
-    <div id="status">Pick a preset to render a looping preview.</div>
+    <div id="status" role="status">Pick a preset to render a looping preview.</div>
+    <div id="result" role="status"></div>
     <div class="actions">
       <button class="act" id="preview">Render preview</button>
       <button class="act ghost" data-fmt="png">Export PNG</button>
@@ -259,30 +292,40 @@ async function preview() {
     body.width = Math.round(body.width * scale);
     body.height = Math.round(body.height * scale);
     const res = await fetch("/api/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
-    if (!res.ok) { el("status").textContent = "Preview failed"; return; }
+    if (!res.ok) throw new Error((await res.json()).error);
     const blob = await res.blob();
     if (queued) return;
     const prior = el("view").src;
     el("view").src = URL.createObjectURL(blob);
     if (prior.startsWith("blob:")) URL.revokeObjectURL(prior);
     el("status").textContent = current + " · looping preview";
+  } catch (e) {
+    el("status").textContent = "Preview failed. " + e.message;
   } finally {
     busy = false;
     if (queued) { queued = false; preview(); }
   }
 }
 async function exportFmt(fmt) {
-  el("status").textContent = "Exporting " + fmt.toUpperCase() + "…";
-  const body = vals(); body.format = fmt;
-  const res = await fetch("/api/export", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
-  if (!res.ok) { el("status").textContent = "Export failed"; return; }
-  const blob = await res.blob();
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = "flocksim-" + body.preset + "." + fmt;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  el("status").textContent = "Saved " + a.download;
+  el("result").textContent = "Exporting " + fmt.toUpperCase() + "…";
+  const buttons = document.querySelectorAll("button[data-fmt]");
+  buttons.forEach(button => button.disabled = true);
+  try {
+    const body = vals(); body.format = fmt;
+    const res = await fetch("/api/export", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
+    if (!res.ok) throw new Error((await res.json()).error);
+    const blob = await res.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "flocksim-" + body.preset + "." + fmt;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    el("result").textContent = "Saved " + a.download;
+  } catch (e) {
+    el("result").textContent = "Export failed. " + e.message;
+  } finally {
+    buttons.forEach(button => button.disabled = false);
+  }
 }
 async function boot() {
   presets = await (await fetch("/api/presets")).json();

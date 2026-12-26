@@ -23,11 +23,18 @@ def ffmpeg_exe() -> str:
     return exe
 
 
+def _rgb(arr: np.ndarray) -> np.ndarray:
+    if (not isinstance(arr, np.ndarray) or np.ma.isMaskedArray(arr) or arr.dtype != np.uint8
+            or arr.ndim != 3 or arr.shape[2] != 3 or not arr.size):
+        raise ValueError("expected a nonempty H×W×3 RGB uint8 frame")
+    return arr
+
+
 def save_image(arr: np.ndarray, path: str | Path) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    img = Image.fromarray(np.asarray(arr, np.uint8), "RGB")
-    if p.suffix.lower() not in IMAGE_EXTS or p.is_symlink():
+    img = Image.fromarray(_rgb(arr))
+    if p.suffix.lower() not in IMAGE_EXTS or p.is_symlink() or (p.exists() and not p.is_file()):
         raise ValueError("unsupported image destination")
     with tempfile.TemporaryDirectory(dir=p.parent, prefix=".flocksim-") as tmp:
         staged = Path(tmp) / ("still" + p.suffix)
@@ -43,7 +50,8 @@ class ClipWriter:
 
     def __init__(self, path: str | Path, width: int, height: int, fps: float, crf: int = 15):
         self.path = Path(path)
-        if self.path.suffix.lower() not in VIDEO_EXTS or self.path.is_symlink():
+        if (self.path.suffix.lower() not in VIDEO_EXTS or self.path.is_symlink()
+                or (self.path.exists() and not self.path.is_file())):
             raise ValueError("expected a GIF or MP4 destination")
         if not np.isfinite(fps) or not 1 <= fps <= 100 or min(width, height) < 1:
             raise ValueError("clip dimensions must be positive and fps between 1 and 100")
@@ -72,14 +80,22 @@ class ClipWriter:
     def write(self, arr: np.ndarray) -> None:
         if self.closed:
             raise RuntimeError("clip writer is closed")
-        if arr.shape != (self.h, self.w, 3) or arr.dtype != np.uint8:
-            raise ValueError(f"expected a {self.w}x{self.h} RGB uint8 frame")
-        if self.gif:
-            Image.fromarray(arr).save(self.work / f"{self.count}.png", compress_level=1)
-        else:
-            assert self.proc is not None and self.proc.stdin is not None
-            self.proc.stdin.write(arr.tobytes())
-        self.count += 1
+        try:
+            if _rgb(arr).shape != (self.h, self.w, 3):
+                raise ValueError(f"expected a {self.w}x{self.h} RGB uint8 frame")
+            if self.gif:
+                Image.fromarray(arr).save(self.work / f"{self.count}.png", compress_level=1)
+            else:
+                assert self.proc is not None and self.proc.stdin is not None
+                try:
+                    self.proc.stdin.write(arr.tobytes())
+                except BrokenPipeError as exc:
+                    reason = (self.work / "encoder.log").read_text(errors="replace").strip()
+                    raise RuntimeError(f"ffmpeg stopped accepting frames. {reason}") from exc
+            self.count += 1
+        except BaseException:
+            self.abort()
+            raise
 
     def _save_gif(self) -> None:
         # Sample a bounded global palette. Full frames stay on disk during
