@@ -199,7 +199,7 @@ INDEX_HTML = r'''<!doctype html>
   main { display:grid; grid-template-columns: 330px 1fr; gap:22px; padding: 12px 28px 32px; }
   .card { background: var(--panel); border:1px solid var(--line); border-radius:16px; padding:18px; }
   label, #preset-title { display:block; color: var(--muted); font-size:12px; letter-spacing:.08em; text-transform:uppercase; margin: 14px 0 6px; }
-  select, input[type=number] { width:100%; background:#0a0e18; color:var(--ink); border:1px solid var(--line);
+  select, input[type=text], input[type=number] { width:100%; background:#0a0e18; color:var(--ink); border:1px solid var(--line);
          border-radius:10px; padding:9px 10px; }
   input[type=range] { width:100%; accent-color: var(--accent); }
   .presets { display:grid; gap:8px; }
@@ -214,6 +214,8 @@ INDEX_HTML = r'''<!doctype html>
   button.act { background: var(--accent); color:#1a1206; border:0; border-radius:999px; padding:10px 16px;
                font-weight:650; cursor:pointer; }
   button.ghost { background: transparent; color: var(--ink); border:1px solid var(--line); }
+  .stage { min-width:0; overflow-wrap:anywhere; }
+  #view[data-stale] { opacity:0.4; }
   #status { color: var(--muted); min-height: 1.2em; }
   @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
 
@@ -235,7 +237,7 @@ button:focus-visible, a:focus-visible {
     <div id="preset-title">Species preset</div>
     <div class="presets" id="presets" role="group" aria-labelledby="preset-title"></div>
     <label for="seed">Seed</label>
-    <input type="number" id="seed" value="3">
+    <input type="text" id="seed" value="3" inputmode="numeric" spellcheck="false">
     <label for="count">Count <span id="cv"></span></label>
     <input type="range" id="count" min="1" max="3000" step="1">
     <label for="cohesion">Cohesion <span id="hv"></span></label>
@@ -250,15 +252,18 @@ button:focus-visible, a:focus-visible {
       <option value="720x1280">720 &times; 1280 (vertical)</option>
       <option value="1080x1080">1080 &times; 1080 (square)</option>
     </select>
-    <label for="duration">Export duration (s)</label>
+    <label for="frame">PNG frame (0–720 at 30 fps)</label>
+    <input type="number" id="frame" value="40" min="0" max="720" step="1" required>
+    <label for="duration">GIF / MP4 duration (s)</label>
     <input type="number" id="duration" value="4" min="1" max="12" step="0.5">
   </section>
   <section class="card stage">
     <img id="view" alt="preview">
-    <div id="status" role="status">Pick a preset to render a looping preview.</div>
+    <div id="status" role="status">Loading presets for the PNG preview…</div>
     <div id="result" role="status"></div>
     <div class="actions">
-      <button class="act" id="preview">Render preview</button>
+      <button class="act" id="preview">Preview loop</button>
+      <button class="act" id="still">Preview PNG</button>
       <button class="act ghost" data-fmt="png">Export PNG</button>
       <button class="act ghost" data-fmt="gif">Export GIF</button>
       <button class="act ghost" data-fmt="mp4">Export MP4</button>
@@ -266,16 +271,63 @@ button:focus-visible, a:focus-visible {
   </section>
 </main>
 <script>
-let presets = [], current = "starling-murmuration", busy = false, queued = false;
+let presets = [], current = "starling-murmuration", busy = false, queued = null;
+let revision = 0, lastStill = null;
 const el = (id) => document.getElementById(id);
-function vals() {
-  const [w, h] = el("size").value.split("x").map(Number);
-  return {
-    preset: current, seed: Number(el("seed").value),
-    count: Number(el("count").value), cohesion: Number(el("cohesion").value),
-    speed: Number(el("speed").value),
-    width: w, height: h, duration: Number(el("duration").value), fps: 30
+function vals(format) {
+  // JS numbers round seeds above 2^53. The API also accepts decimal strings.
+  const seed = el("seed").value.trim();
+  if (!/^[+-]?[0-9]+$/.test(seed)) throw new Error("Enter an integer seed.");
+  const [width, height] = el("size").value.split("x").map(Number);
+  const body = {
+    preset: current, seed, width, height, count: Number(el("count").value),
+    cohesion: Number(el("cohesion").value), speed: Number(el("speed").value)
   };
+  if (format === "loop") {
+    const scale = 480 / Math.max(width, height);
+    body.width = Math.round(width * scale);
+    body.height = Math.round(height * scale);
+    return body;
+  }
+  body.format = format;
+  body.fps = 30;
+  if (format === "png") {
+    const frame = el("frame").value;
+    if (!/^[0-9]+$/.test(frame) || Number(frame) > 720) {
+      throw new Error("Choose a PNG frame from 0 to 720.");
+    }
+    body.frame = Number(frame);
+  } else {
+    body.duration = Number(el("duration").value);
+    if (!(body.duration >= 1 && body.duration <= 12 && Number.isInteger(body.duration * 2))) {
+      throw new Error("Choose 1–12 seconds in steps of 0.5 seconds.");
+    }
+  }
+  return body;
+}
+async function requestImage(path, body) {
+  const res = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"},
+                                 body:JSON.stringify(body)});
+  if (!res.ok) throw new Error((await res.json()).error);
+  return res.blob();
+}
+function stillImage(body) {
+  const key = JSON.stringify(body);
+  if (lastStill?.key === key) return lastStill.promise;
+  // Share one render even when download starts while the preview is pending.
+  const promise = requestImage("/api/export", body).catch(error => {
+    if (lastStill?.promise === promise) lastStill = null;
+    throw error;
+  });
+  lastStill = {key, promise};
+  return promise;
+}
+function markChanged() {
+  revision++;
+  queued = null;
+  lastStill = null;
+  el("view").setAttribute("data-stale", "");
+  el("status").textContent = "Settings changed. Preview again to see the new selection.";
 }
 function syncLabels() {
   el("cv").textContent = el("count").value;
@@ -284,36 +336,52 @@ function syncLabels() {
 }
 function selectPreset(slug) {
   current = slug;
+  lastStill = null;
   const p = presets.find(x => x.slug === slug);
   el("count").value = p.count;
   el("cohesion").value = p.cohesion;
   el("speed").value = 1;
   syncLabels();
   document.querySelectorAll(".preset").forEach(b => b.classList.toggle("active", b.dataset.slug === slug));
-  preview();
+  preview("png");
 }
-async function preview() {
-  if (busy) { queued = true; return; }
+async function preview(kind = "loop") {
+  const ticket = ++revision;
+  el("view").setAttribute("data-stale", "");
+  el("status").textContent = kind === "png" ? "Rendering PNG…" : "Rendering a short loop…";
+  if (busy) { queued = kind; return; }
   busy = true;
-  el("status").textContent = "Simulating flock…";
+  let url;
   try {
-    const body = vals();
-    const scale = 480 / Math.max(body.width, body.height);
-    body.width = Math.round(body.width * scale);
-    body.height = Math.round(body.height * scale);
-    const res = await fetch("/api/preview", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
-    if (!res.ok) throw new Error((await res.json()).error);
-    const blob = await res.blob();
-    if (queued) return;
-    const prior = el("view").src;
-    el("view").src = URL.createObjectURL(blob);
+    const body = vals(kind);
+    const blob = kind === "png" ? await stillImage(body) : await requestImage("/api/preview", body);
+    if (ticket !== revision) return;
+    const image = new Image();
+    url = URL.createObjectURL(blob);
+    image.src = url;
+    await image.decode();
+    if (ticket !== revision) return;
+    const view = el("view");
+    const prior = view.src;
+    view.src = url;
+    url = null;
     if (prior.startsWith("blob:")) URL.revokeObjectURL(prior);
-    el("status").textContent = current + " · looping preview";
+    view.removeAttribute("data-stale");
+    const detail = kind === "png" ? "PNG frame " + body.frame + " at 30 fps" : "short loop at 24 fps";
+    view.alt = body.preset + " · " + detail;
+    el("status").textContent = view.alt + " · " + body.width + "×" + body.height;
   } catch (e) {
+    if (ticket !== revision) return;
+    if (kind === "png") lastStill = null;
     el("status").textContent = "Preview failed. " + e.message;
   } finally {
+    if (url) URL.revokeObjectURL(url);
     busy = false;
-    if (queued) { queued = false; preview(); }
+    if (queued) {
+      const next = queued;
+      queued = null;
+      preview(next);
+    }
   }
 }
 async function exportFmt(fmt) {
@@ -321,16 +389,15 @@ async function exportFmt(fmt) {
   const buttons = document.querySelectorAll("button[data-fmt]");
   buttons.forEach(button => button.disabled = true);
   try {
-    const body = vals(); body.format = fmt;
-    const res = await fetch("/api/export", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)});
-    if (!res.ok) throw new Error((await res.json()).error);
-    const blob = await res.blob();
+    const body = vals(fmt);
+    const blob = fmt === "png" ? await stillImage(body) : await requestImage("/api/export", body);
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = "flocksim-" + body.preset + "." + fmt;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-    el("result").textContent = "Saved " + a.download;
+    const details = fmt === "png" ? "frame " + body.frame : body.duration + " s";
+    el("result").textContent = "Download started · " + a.download + " · " + details;
   } catch (e) {
     el("result").textContent = "Export failed. " + e.message;
   } finally {
@@ -349,9 +416,12 @@ async function boot() {
     b.onclick = () => selectPreset(p.slug);
     box.append(b);
   });
-  ["count","cohesion","speed"].forEach(id => el(id).oninput = syncLabels);
-  el("size").onchange = preview;
-  el("preview").onclick = preview;
+  ["count","cohesion","speed","seed","frame"].forEach(id => {
+    el(id).oninput = () => { syncLabels(); markChanged(); };
+  });
+  el("size").onchange = () => preview("png");
+  el("preview").onclick = () => preview();
+  el("still").onclick = () => preview("png");
   document.querySelectorAll("[data-fmt]").forEach(b => b.onclick = () => exportFmt(b.dataset.fmt));
   selectPreset(current);
 }

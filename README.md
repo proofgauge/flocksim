@@ -86,6 +86,34 @@ write_clip(render_clip("monarch-flutter", 960, 540, seed=3, frames=96, fps=24, l
 
 `simulate_frames` and `render_clip` accept `count`, `cohesion`, `alignment`, `speed` and `ss`.
 
+## Check the exact PNG before downloading
+
+Choose a preset and export size in Studio. Set **PNG frame** to a zero-based
+index from 0 through 720. At 30 fps, frame 30 is one second after warm-up.
+The first preview shows frame 40. Selecting a preset or changing the size
+also renders a full-resolution still. After editing the other controls,
+use **Preview PNG** to refresh it. **Export PNG** downloads those same
+bytes when the settings match.
+The two buttons share a pending render if you click them in quick succession.
+
+Changing a still setting dims the old image until the next preview. A late
+response cannot replace the new selection. **Preview loop** is a separate
+low-resolution animation at 24 fps. The GIF / MP4 duration control applies
+only to video and GIF exports.
+
+Seeds are signed decimal integers. Studio sends the digits as text so that
+an input such as `9007199254740993` reaches Python intact. A blank seed
+is an error. For a matching example use the default starling preset, five
+birds, frame 7 and 1280 × 720 in Studio, then run in a fresh directory
+
+```sh
+flocksim render -p starling-murmuration --seed 9007199254740993 --count 5 --frame 7 --resolution 1280x720 -o check.png
+```
+
+Run `python -m pytest -q tests/test_studio_stills.py` with Node.js on the
+path for the offline controls check. The browser test also verifies one PNG
+request and compares the file downloaded by the browser to that response.
+
 ## Matching frames across interfaces
 
 The first frame after warm-up has index 0. Use the same seed, dimensions, fps, supersampling and frame number when comparing outputs. For a still, the CLI and Studio default to 40, and Python's `render_still` defaults to 30. The CLI previously selected frame 1 for `--frame 2`. A local check of the following example went from 1,045 differing RGB components to zero.
